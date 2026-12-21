@@ -9,27 +9,45 @@ dotenv.config();
 const OWNER_EMAIL = (process.env.ADMIN_EMAIL || 'admin@jrcc.com').trim().toLowerCase();
 const OWNER_USERNAME = (process.env.ADMIN_USERNAME || 'admin').trim().toLowerCase();
 const OWNER_PASSWORD = process.env.ADMIN_PASSWORD || 'jrcc2026';
+const HAS_EXPLICIT_OWNER_ENV = Boolean(
+  process.env.ADMIN_EMAIL || process.env.ADMIN_USERNAME || process.env.ADMIN_PASSWORD,
+);
+const OWNER_ENV_DIGEST = HAS_EXPLICIT_OWNER_ENV
+  ? crypto
+      .createHash('sha256')
+      .update(`${process.env.ADMIN_EMAIL || ''}|${process.env.ADMIN_USERNAME || ''}|${process.env.ADMIN_PASSWORD || ''}`)
+      .digest('hex')
+  : '';
 
 // Stateless signing secret so admin logins stay valid across all Vercel serverless instances
 const SESSION_SECRET =
-  process.env.SESSION_SECRET ||
+  (process.env.SESSION_SECRET || '').trim() ||
   crypto.createHash('sha256').update(`jrcc-session:${OWNER_EMAIL}:${OWNER_PASSWORD}`).digest('hex');
 
 const IS_VERCEL = Boolean(process.env.VERCEL);
-const REDIS_URL = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
-const REDIS_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const REDIS_URL = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+const REDIS_TOKEN = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
 const USE_REDIS = Boolean(REDIS_URL && REDIS_TOKEN);
-const REDIS_KEY = process.env.STORE_REDIS_KEY || 'jrcc:store:v1';
 
-const REPO_DATA_FILE = path.resolve(process.cwd(), 'data', 'store.json');
-const RUNTIME_DATA_FILE = IS_VERCEL ? path.join('/tmp', 'jrcc-store.json') : REPO_DATA_FILE;
+const REDIS_STORE_KEY = (process.env.STORE_REDIS_KEY || 'jrcc:store:v1').trim();
+const REDIS_GCASH_QR_KEY = `${REDIS_STORE_KEY}:qr:gcash`;
+const REDIS_MARIBANK_QR_KEY = `${REDIS_STORE_KEY}:qr:maribank`;
+const redisReceiptKey = (bookingId: string) => `${REDIS_STORE_KEY}:receipt:${bookingId}`;
+
+const RUNTIME_DATA_FILE = IS_VERCEL
+  ? path.join('/tmp', 'jrcc-store.json')
+  : path.resolve(process.cwd(), 'data', 'store.json');
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const VALID_HOURS = new Set([6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
 const MAX_SLOTS = 16;
 const RECEIPT_MAX_LEN = 250000;
 const QR_IMAGE_MAX_LEN = 320000;
+const OVERVIEW_RECEIPT_BUDGET_BYTES = 3_000_000; // Keeps /api/admin/overview safely under Vercel's 4.5 MB response cap
 const SAFE_RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+const SAFE_RECEIPT_DATA_URI_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
@@ -89,6 +107,7 @@ interface BookingRecord {
   status: 'Verifying' | 'Confirmed' | 'Cancelled';
   isWalkIn: boolean;
   receiptData: string;
+  hasReceipt?: boolean;
   stampAwarded?: boolean;
   createdAt: string;
   updatedAt: string;
@@ -102,6 +121,7 @@ interface AdminAccountRecord {
   role: 'owner' | 'staff';
   passwordSalt: string;
   passwordHash: string;
+  envSyncedDigest?: string;
   createdAt: string;
 }
 
@@ -171,6 +191,14 @@ function validateQrDataUri(raw: unknown): string | null {
   if (!trimmed) return '';
   if (trimmed.length > QR_IMAGE_MAX_LEN) return null;
   if (!SAFE_RASTER_DATA_URI_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function validateReceiptDataUri(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > RECEIPT_MAX_LEN) return null;
+  if (!SAFE_RECEIPT_DATA_URI_RE.test(trimmed)) return null;
   return trimmed;
 }
 
@@ -302,6 +330,7 @@ function createInitialStore(): StoreData {
         role: 'owner',
         passwordSalt: ownerCred.salt,
         passwordHash: ownerCred.hash,
+        envSyncedDigest: OWNER_ENV_DIGEST || undefined,
         createdAt: now,
       },
     ],
@@ -367,6 +396,14 @@ function normalizeAndSyncStore(parsed: StoreData): { store: StoreData; changed: 
   if (!Array.isArray(parsed.promoClaims)) parsed.promoClaims = [];
 
   for (const b of parsed.bookings) {
+    if (typeof b.receiptData !== 'string') {
+      b.receiptData = '';
+      migrated = true;
+    }
+    if (b.receiptData && !b.hasReceipt) {
+      b.hasReceipt = true;
+      migrated = true;
+    }
     if (!b.isWalkIn && !b.normalizedPhone && b.phone) {
       const d = normalizePHMobile(b.phone);
       if (d.length === 10) {
@@ -420,18 +457,19 @@ function normalizeAndSyncStore(parsed: StoreData): { store: StoreData; changed: 
       role: 'owner',
       passwordSalt: cred.salt,
       passwordHash: cred.hash,
+      envSyncedDigest: OWNER_ENV_DIGEST || undefined,
       createdAt: new Date().toISOString(),
     };
     parsed.admins.unshift(ownerAccount);
     migrated = true;
-  } else if (process.env.ADMIN_EMAIL || process.env.ADMIN_USERNAME || process.env.ADMIN_PASSWORD) {
+  } else if (HAS_EXPLICIT_OWNER_ENV && ownerAccount.envSyncedDigest !== OWNER_ENV_DIGEST) {
+    // Only sync from Vercel env vars when the env var values themselves change,
+    // so manual updates via PATCH /api/admin/password are never overwritten on subsequent requests.
     if (process.env.ADMIN_EMAIL && ownerAccount.email !== OWNER_EMAIL) {
       ownerAccount.email = OWNER_EMAIL;
-      migrated = true;
     }
     if (process.env.ADMIN_USERNAME && ownerAccount.username !== OWNER_USERNAME) {
       ownerAccount.username = OWNER_USERNAME;
-      migrated = true;
     }
     if (
       process.env.ADMIN_PASSWORD &&
@@ -440,17 +478,30 @@ function normalizeAndSyncStore(parsed: StoreData): { store: StoreData; changed: 
       const cred = hashPassword(OWNER_PASSWORD);
       ownerAccount.passwordSalt = cred.salt;
       ownerAccount.passwordHash = cred.hash;
-      migrated = true;
     }
+    ownerAccount.envSyncedDigest = OWNER_ENV_DIGEST;
+    migrated = true;
   }
 
   return { store: parsed, changed: migrated };
 }
 
+function resolveSeedFilePath(): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), 'data', 'store.json'),
+    path.resolve(import.meta.dirname, '..', 'data', 'store.json'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 function readSeedFileOrDefault(): StoreData {
   try {
-    if (fs.existsSync(REPO_DATA_FILE)) {
-      const raw = fs.readFileSync(REPO_DATA_FILE, 'utf8');
+    const seedPath = resolveSeedFilePath();
+    if (seedPath) {
+      const raw = fs.readFileSync(seedPath, 'utf8');
       return JSON.parse(raw) as StoreData;
     }
   } catch (err) {
@@ -470,13 +521,92 @@ async function redisCommand<T = unknown>(command: string[]): Promise<T> {
   });
   if (!res.ok) {
     const bodyText = await res.text().catch(() => '');
-    throw new Error(`Redis REST error (${res.status}): ${bodyText}`);
+    throw new Error(`Redis REST error (${res.status}): ${bodyText.slice(0, 200)}`);
   }
   const payload = (await res.json()) as { result?: T; error?: string };
   if (payload.error) {
     throw new Error(`Redis command error: ${payload.error}`);
   }
   return payload.result as T;
+}
+
+function stripBlobsForRedis(data: StoreData): StoreData {
+  return {
+    ...data,
+    settings: {
+      ...data.settings,
+      gcashQrData: '',
+      maribankQrData: '',
+    },
+    bookings: data.bookings.map((b) => ({
+      ...b,
+      hasReceipt: Boolean(b.hasReceipt || b.receiptData),
+      receiptData: '',
+    })),
+  };
+}
+
+async function saveSettingsQrs(gcashQrData: string, maribankQrData: string): Promise<void> {
+  if (!USE_REDIS) return;
+  await Promise.all([
+    gcashQrData
+      ? redisCommand(['SET', REDIS_GCASH_QR_KEY, gcashQrData])
+      : redisCommand(['DEL', REDIS_GCASH_QR_KEY]),
+    maribankQrData
+      ? redisCommand(['SET', REDIS_MARIBANK_QR_KEY, maribankQrData])
+      : redisCommand(['DEL', REDIS_MARIBANK_QR_KEY]),
+  ]);
+}
+
+async function saveBookingReceipt(bookingId: string, receiptData: string): Promise<void> {
+  if (!USE_REDIS || !receiptData) return;
+  await redisCommand(['SET', redisReceiptKey(bookingId), receiptData]);
+}
+
+async function hydrateSettingsQrs(store: StoreData): Promise<void> {
+  if (!USE_REDIS) return;
+  const [gcashQr, maribankQr] = await Promise.all([
+    redisCommand<string | null>(['GET', REDIS_GCASH_QR_KEY]),
+    redisCommand<string | null>(['GET', REDIS_MARIBANK_QR_KEY]),
+  ]);
+  store.settings.gcashQrData = typeof gcashQr === 'string' ? gcashQr : '';
+  store.settings.maribankQrData = typeof maribankQr === 'string' ? maribankQr : '';
+}
+
+async function hydrateBookingReceipts(store: StoreData): Promise<void> {
+  if (!USE_REDIS) return;
+  // Prioritize Verifying bookings first so admins always see pending payment proofs,
+  // then load remaining recent receipts up to OVERVIEW_RECEIPT_BUDGET_BYTES.
+  const candidates = [
+    ...store.bookings.filter((b) => b.hasReceipt && b.status === 'Verifying'),
+    ...store.bookings.filter((b) => b.hasReceipt && b.status !== 'Verifying'),
+  ];
+  let totalBytes = 0;
+  const BATCH_SIZE = 6;
+  for (let i = 0; i < candidates.length && totalBytes < OVERVIEW_RECEIPT_BUDGET_BYTES; i += BATCH_SIZE) {
+    const batch = candidates.slice(i, i + BATCH_SIZE);
+    const values = await Promise.all(
+      batch.map((b) => redisCommand<string | null>(['GET', redisReceiptKey(b.id)]).catch(() => null)),
+    );
+    for (let j = 0; j < batch.length; j += 1) {
+      const val = values[j];
+      if (typeof val === 'string' && val.length > 0 && totalBytes + val.length <= OVERVIEW_RECEIPT_BUDGET_BYTES) {
+        batch[j].receiptData = val;
+        totalBytes += val.length;
+      }
+    }
+  }
+}
+
+async function seedRedisBlobs(store: StoreData): Promise<void> {
+  if (!USE_REDIS) return;
+  await saveSettingsQrs(store.settings.gcashQrData, store.settings.maribankQrData);
+  const bookingsWithReceipts = store.bookings.filter((b) => Boolean(b.receiptData));
+  const BATCH_SIZE = 6;
+  for (let i = 0; i < bookingsWithReceipts.length; i += BATCH_SIZE) {
+    const batch = bookingsWithReceipts.slice(i, i + BATCH_SIZE);
+    await Promise.all(batch.map((b) => saveBookingReceipt(b.id, b.receiptData)));
+  }
 }
 
 function writeFileAtomically(filePath: string, data: StoreData): void {
@@ -498,7 +628,7 @@ function writeFileAtomically(filePath: string, data: StoreData): void {
 
 async function loadStore(): Promise<StoreData> {
   if (USE_REDIS) {
-    const raw = await redisCommand<string | null>(['GET', REDIS_KEY]);
+    const raw = await redisCommand<string | null>(['GET', REDIS_STORE_KEY]);
     if (raw) {
       try {
         const parsed = JSON.parse(raw) as StoreData;
@@ -510,6 +640,7 @@ async function loadStore(): Promise<StoreData> {
       }
     }
     const { store } = normalizeAndSyncStore(readSeedFileOrDefault());
+    await seedRedisBlobs(store);
     await saveStore(store);
     return store;
   }
@@ -535,7 +666,8 @@ async function loadStore(): Promise<StoreData> {
 
 async function saveStore(data: StoreData): Promise<void> {
   if (USE_REDIS) {
-    await redisCommand(['SET', REDIS_KEY, JSON.stringify(data)]);
+    const lightweight = stripBlobsForRedis(data);
+    await redisCommand(['SET', REDIS_STORE_KEY, JSON.stringify(lightweight)]);
     return;
   }
   writeFileAtomically(RUNTIME_DATA_FILE, data);
@@ -759,7 +891,36 @@ async function buildCustomerStampSummary(store: StoreData, name: string, digits:
 export const app = express();
 app.use(express.json({ limit: '1.5mb' }));
 
-// Load fresh store state before every API route
+// Prevent browsers/proxies from caching live court availability or admin data
+app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
+
+// ---------- Health Check (Mounted before store middleware for clear diagnostics) ----------
+app.get('/api/health', async (_req: Request, res: Response) => {
+  const storageMode = USE_REDIS ? 'upstash-redis' : IS_VERCEL ? 'tmp-ephemeral' : 'local-file';
+  try {
+    const store = await loadStore();
+    res.json({
+      ok: true,
+      storage: storageMode,
+      courtsCount: store.courts.length,
+      bookingsCount: store.bookings.length,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      storage: storageMode,
+      error: err instanceof Error ? err.message : 'Storage initialization failed.',
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
+// Load fresh store state before all other API routes
 app.use(
   '/api',
   asyncHandler(async (req, _res, next) => {
@@ -768,25 +929,13 @@ app.use(
   }),
 );
 
-// ---------- Health Check (Visit /api/health after deploy to verify) ----------
-app.get(
-  '/api/health',
-  asyncHandler(async (req, res) => {
-    res.json({
-      ok: true,
-      storage: USE_REDIS ? 'upstash-redis' : IS_VERCEL ? 'tmp-ephemeral' : 'local-file',
-      courtsCount: req.store.courts.length,
-      bookingsCount: req.store.bookings.length,
-      timestamp: new Date().toISOString(),
-    });
-  }),
-);
-
 // ---------- Public Venue & Non-PII Availability ----------
 app.get(
   '/api/venue',
   asyncHandler(async (req, res) => {
     const store = req.store;
+    await hydrateSettingsQrs(store);
+
     const dateParam =
       typeof req.query.date === 'string' && isValidISODate(req.query.date)
         ? req.query.date
@@ -825,7 +974,7 @@ app.post(
     const notes = String(body.notes || '').trim().slice(0, 300);
     const date = String(body.date || '');
     const paymentMethod = body.paymentMethod === 'MariBank' ? 'MariBank' : 'GCash';
-    const receiptData = String(body.receiptData || '');
+    const receiptData = validateReceiptDataUri(body.receiptData);
     const rawSlots = Array.isArray(body.slots) ? body.slots : [];
 
     if (!playerName) {
@@ -848,8 +997,8 @@ app.post(
       res.status(400).json({ error: 'Select between 1 and 16 slots.' });
       return;
     }
-    if (!receiptData.startsWith('data:image/') || receiptData.length > RECEIPT_MAX_LEN) {
-      res.status(400).json({ error: 'Please upload a valid payment screenshot.' });
+    if (!receiptData) {
+      res.status(400).json({ error: 'Please upload a valid payment screenshot (PNG, JPG, or WebP).' });
       return;
     }
 
@@ -908,10 +1057,13 @@ app.post(
       status: 'Verifying',
       isWalkIn: false,
       receiptData,
+      hasReceipt: true,
       createdAt: now,
       updatedAt: now,
     };
 
+    // Save receipt blob first so no booking is stored without its proof of payment
+    await saveBookingReceipt(booking.id, receiptData);
     store.bookings.unshift(booking);
     upsertCustomer(store, playerName, phoneDigits, email);
     await saveStore(store);
@@ -1120,6 +1272,7 @@ app.get(
   requireAdmin,
   asyncHandler(async (req, res) => {
     const store = req.store;
+    await Promise.all([hydrateSettingsQrs(store), hydrateBookingReceipts(store)]);
     res.json({
       courts: [...store.courts].sort((a, b) => a.sortOrder - b.sortOrder),
       settings: store.settings,
@@ -1224,6 +1377,7 @@ app.post(
       status: 'Confirmed',
       isWalkIn: true,
       receiptData: '',
+      hasReceipt: false,
       createdAt: now,
       updatedAt: now,
     };
@@ -1267,6 +1421,7 @@ app.put(
       maribankQrData,
       updatedAt: new Date().toISOString(),
     };
+    await saveSettingsQrs(gcashQrData, maribankQrData);
     await saveStore(store);
     res.json({ settings: store.settings });
   }),
@@ -1638,12 +1793,12 @@ app.post(
 );
 
 // Clean JSON 404 for unknown API routes and JSON error handler
-app.all('/api/*', (_req: Request, res: Response) => {
+app.all(['/api', '/api/*'], (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-  if (req.path.startsWith('/api/')) {
+  if (req.path.startsWith('/api')) {
     const errObj =
       typeof err === 'object' && err !== null ? (err as { status?: unknown; type?: unknown }) : null;
     const status = typeof errObj?.status === 'number' ? errObj.status : 500;
