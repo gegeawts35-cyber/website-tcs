@@ -7,7 +7,7 @@ import { app } from './api/index';
 dotenv.config();
 
 const PORT = Number(process.env.PORT || 3000);
-const isProd = process.env.NODE_ENV === 'production';
+const isProd = process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 const DIST_DIR = path.resolve(process.cwd(), 'dist');
 
 async function startLocalServer() {
